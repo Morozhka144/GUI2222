@@ -23,6 +23,70 @@ if genv.MoroLumina and genv.MoroLumina.Unload then
     pcall(function() genv.MoroLumina:Unload() end)
 end
 
+-- Auto-detect the caller script (source code, file path, or URL) for Execute on Teleport
+local _getinfo = (debug and debug.getinfo) or getinfo
+local _selfShort = debug and debug.info and debug.info(1, "s")
+local _selfFull
+if _getinfo then
+    local ok, info = pcall(_getinfo, 1)
+    if ok and info then _selfFull = info.source end
+end
+
+local function detectCurrentScript()
+    local isFileFn = isfile
+    for lvl = 2, 18 do
+        local fn = debug and debug.info and debug.info(lvl, "f")
+        local shortSrc = debug and debug.info and debug.info(lvl, "s")
+        local fullSrc
+        if _getinfo then
+            local ok, info = pcall(_getinfo, lvl)
+            if ok and info then
+                fullSrc = info.source
+                shortSrc = shortSrc or info.short_src
+                fn = fn or info.func
+            elseif not fn then
+                break
+            end
+        elseif not fn then
+            break
+        end
+
+        local isSelf = (_selfFull and fullSrc == _selfFull) or (_selfShort and shortSrc == _selfShort)
+        if not isSelf then
+            local candidates = {}
+            if type(fullSrc) == "string" and #fullSrc > 0 then table.insert(candidates, fullSrc) end
+            if type(shortSrc) == "string" and #shortSrc > 0 and shortSrc ~= fullSrc then table.insert(candidates, shortSrc) end
+
+            for _, src in ipairs(candidates) do
+                local prefix = src:sub(1, 1)
+                if prefix == "@" or prefix == "=" then
+                    local path = src:sub(2)
+                    if path:match("^https?://") then return { url = path } end
+                    if isFileFn then
+                        local ok, exists = pcall(isFileFn, path)
+                        if ok and exists then return { file = path } end
+                    end
+                end
+                if src:match("^https?://") then
+                    return { url = src }
+                end
+                if isFileFn and #src < 260 and not src:find("[\r\n]") and not src:match("^%[string ") then
+                    local ok, exists = pcall(isFileFn, src)
+                    if ok and exists then return { file = src } end
+                end
+                if not src:match("^%[string ") and prefix ~= "@" and prefix ~= "=" and loadstring then
+                    local ok, compiled = pcall(loadstring, src)
+                    if ok and type(compiled) == "function" then
+                        return { script = src }
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+local _moduleCallerScript = detectCurrentScript()
+
 ----------------------------------------------------------------------
 -- Library state
 ----------------------------------------------------------------------
@@ -871,23 +935,54 @@ end
 ----------------------------------------------------------------------
 -- Teleport / server tools
 ----------------------------------------------------------------------
+local function getQueueTeleportFn()
+    return queue_on_teleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+        or queueonteleport
+        or (genv and genv.queue_on_teleport)
+end
+
+function Library:_GetTeleportSource()
+    local w = self.Window
+    if not w then return nil end
+    if w.TeleportScript and #w.TeleportScript > 0 then
+        return w.TeleportScript
+    end
+    if w.TeleportUrl and #w.TeleportUrl > 0 then
+        return ("loadstring(game:HttpGet(%q))()"):format(w.TeleportUrl)
+    end
+    local det = w._detectedTeleport
+    if det then
+        if det.script and #det.script > 0 then
+            return det.script
+        elseif det.url and #det.url > 0 then
+            return ("loadstring(game:HttpGet(%q))()"):format(det.url)
+        elseif det.file and #det.file > 0 then
+            return ("loadstring(readfile(%q))()"):format(det.file)
+        end
+    end
+    if w.TeleportFile and #w.TeleportFile > 0 then
+        return ("loadstring(readfile(%q))()"):format(w.TeleportFile)
+    end
+    return nil
+end
+
 function Library:_QueueTeleport()
-    local q = queue_on_teleport or (syn and syn.queue_on_teleport) or queueonteleport
+    local q = getQueueTeleportFn()
     if not q then return false end
     local w = self.Window
-    local src
-    if w.TeleportScript and #w.TeleportScript > 0 then
-        src = w.TeleportScript
-    elseif w.TeleportUrl and #w.TeleportUrl > 0 then
-        src = ("loadstring(game:HttpGet(%q))()"):format(w.TeleportUrl)
-    else
-        src = ("loadstring(readfile(%q))()"):format(w.TeleportFile)
-    end
-    local code = ("if not game:IsLoaded() then game.Loaded:Wait() end\ntask.wait(%s)\n%s"):format(tostring(w.TeleportDelay), src)
+    local src = self:_GetTeleportSource()
+    if not src then return false end
+    local delaySec = tonumber(w and w.TeleportDelay) or 5
+    local code = ("do\n\tif not game:IsLoaded() then game.Loaded:Wait() end\n\tlocal p = game:GetService(\"Players\")\n\twhile not p.LocalPlayer do task.wait() end\n\tlocal d = %s\n\tif d > 0 then task.wait(d) end\nend\n%s"):format(tostring(delaySec), src)
     return (pcall(q, code))
 end
 
 function Library:Rejoin()
+    if self.Window and self.Window.ExecuteOnTeleport and not Library._queued then
+        Library._queued = Library:_QueueTeleport()
+    end
     if #Players:GetPlayers() <= 1 then
         LocalPlayer:Kick("\nRejoining...")
         task.wait()
@@ -975,6 +1070,9 @@ function Library:ServerHop()
         return
     end
     if w then w:Notify({ Title = "Server Hop", Text = ("Joining server with %d/%d players"):format(pick.playing, pick.maxPlayers), Type = "success" }) end
+    if w and w.ExecuteOnTeleport and not Library._queued then
+        Library._queued = Library:_QueueTeleport()
+    end
     TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer)
 end
 
@@ -3185,11 +3283,12 @@ function Library:CreateWindow(cfg)
     win.Subtitle = cfg.Subtitle or ("v" .. Library.Version)
     win.Logo = cfg.Logo -- nil = the MoroElite logo, false = title letter, or your own image
     win.ToggleKey = resolveKey(cfg.ToggleKey or cfg.Key) or Enum.KeyCode.RightShift
-    win.TeleportFile = cfg.TeleportFile or "Doors.lua"
+    win.TeleportFile = cfg.TeleportFile
     win.TeleportDelay = cfg.TeleportDelay or 5
     win.ExecuteOnTeleport = cfg.ExecuteOnTeleport and true or false
     win.TeleportUrl = cfg.TeleportUrl
     win.TeleportScript = cfg.TeleportScript
+    win._detectedTeleport = detectCurrentScript() or _moduleCallerScript
     win.NotifySound = cfg.NotifySound ~= false
     -- the shared menu preferences that matter before the Settings tab exists
     local prefs = Library:LoadPrefs()
@@ -4770,6 +4869,8 @@ prop("NotifySoundVolume", "NotifySoundVolume", "NotifySoundVolume", function(v) 
 prop("ExecuteOnTeleport", "ExecuteOnTeleport", "ExecuteOnTeleport", toBool)
 prop("TeleportDelay", "TeleportDelay", "TeleportDelay", function(v) v = tonumber(v) return v and math.clamp(v, 0, 30) or nil end)
 prop("TeleportFile", "TeleportFile", "TeleportFile", function(v) return type(v) == "string" and v or nil end)
+prop("TeleportUrl", "TeleportUrl", "TeleportUrl", function(v) return type(v) == "string" and v or nil end)
+prop("TeleportScript", "TeleportScript", "TeleportScript", function(v) return type(v) == "string" and v or nil end)
 
 ----------------------------------------------------------------------
 -- Settings & Configs tabs
@@ -4974,9 +5075,17 @@ function Window:AddSettingsTab()
 
     -- Teleport
     local tsec = R:CreateSection({ Name = "Teleport", Icon = "plane" })
-    ui.ExecuteOnTeleport = tsec:AddToggle({ Name = "Execute on Teleport", Default = self.ExecuteOnTeleport, NoFastMenu = true, Tooltip = "Re-runs the script after a server change", Callback = function(v) win:SetExecuteOnTeleport(v) end })
+    ui.ExecuteOnTeleport = tsec:AddToggle({ Name = "Execute on Teleport", Default = self.ExecuteOnTeleport, NoFastMenu = true, Tooltip = "Automatically re-runs the current script after a server change", Callback = function(v)
+        win:SetExecuteOnTeleport(v)
+        if v then
+            if not getQueueTeleportFn() then
+                win:Notify({ Title = "Teleport", Text = "Executor does not support queue_on_teleport.", Type = "warning" })
+            elseif not Library:_GetTeleportSource() then
+                win:Notify({ Title = "Teleport", Text = "Could not capture current script source.", Type = "warning" })
+            end
+        end
+    end })
     ui.TeleportDelay = tsec:AddSlider({ Name = "Execution Delay", Tooltip = "Seconds to wait after a teleport before the script runs again", Min = 0, Max = 30, Default = self.TeleportDelay, Suffix = "s", Decimals = 1, Callback = function(v) win:SetTeleportDelay(v) end })
-    ui.TeleportFile = tsec:AddTextbox({ Name = "Teleport File", Tooltip = "File in the workspace folder that runs after a teleport", Default = self.TeleportFile, Callback = function(v) if v ~= "" then win:SetTeleportFile(v) end end })
 
     -- Actions
     local asec = R:CreateSection({ Name = "Actions", Icon = "activity" })
