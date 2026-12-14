@@ -3613,34 +3613,80 @@ function Library:CreateWindow(cfg)
         end
     end)
 
-    -- Mobile OPEN button
+    -- Mobile OPEN button (dark capsule matching Watermark / Fast Menu)
+    local mobPos = UDim2.new(0.5, -42, 0, 70)
+    if type(prefs["MobileButtonPos"]) == "table" and #prefs["MobileButtonPos"] == 4 then
+        local p = prefs["MobileButtonPos"]
+        mobPos = UDim2.new(tonumber(p[1]) or 0.5, tonumber(p[2]) or -42, tonumber(p[3]) or 0, tonumber(p[4]) or 70)
+    end
+    local mobStroke = stroke(WHITE, 0.86)
     local mob = new("TextButton", {
-        Parent = Gui, Position = UDim2.new(0.5, -40, 0, 70), Size = UDim2.fromOffset(80, 34), Text = "", BackgroundColor3 = WHITE, Visible = false,
-    }, { corner("full"), stroke(WHITE, 0.7) })
-    trackGrad(new("UIGradient", { Parent = mob, Rotation = 20 }))
-    local mobInner = new("Frame", { Parent = mob, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 }, { hlist(6, Enum.HorizontalAlignment.Center) })
-    local _, mobIc, mobIcT = makeIcon(mobInner, "layout-grid", 14, WHITE, nil)
-    local mobTxt = new("TextLabel", { Parent = mobInner, LayoutOrder = 2, Size = UDim2.fromOffset(0, 34), AutomaticSize = Enum.AutomaticSize.X, Text = "Open", W = "SemiBold", TextSize = 13 })
+        Parent = Gui, Position = mobPos, Size = UDim2.fromOffset(0, 32), AutomaticSize = Enum.AutomaticSize.X,
+        Text = "", BackgroundColor3 = Theme.Card, BackgroundTransparency = 0.08, Visible = false,
+    }, { corner("full"), mobStroke, pad(13, 0, 13, 0), hlist(7) })
+    local mobScale = new("UIScale", { Parent = mob, Scale = 1 })
+    local _, mobIc, mobIcT = makeIcon(mob, "layout-grid", 14, Theme.Accent, nil)
+    if mobIc then trackAccent(mobIc, mobIcT and "TextColor3" or "ImageColor3") end
+    local mobTxt = new("TextLabel", {
+        Parent = mob, LayoutOrder = 2, Size = UDim2.fromOffset(0, 32), AutomaticSize = Enum.AutomaticSize.X,
+        Text = win.Open and "Close" or "Open", TextColor3 = Theme.Text, W = "SemiBold", TextSize = 13,
+    })
+    local mobHover = false
+    local function mobLook()
+        mobTxt.Text = win.Open and "Close" or "Open"
+        local active = win.Open or mobHover
+        tween(mob, { BackgroundColor3 = mobHover and Theme.FieldHover or Theme.Card }, 0.18)
+        tween(mobStroke, { Color = active and Theme.Accent or WHITE, Transparency = win.Open and 0.35 or (mobHover and 0.45 or 0.86) }, 0.18)
+    end
+    win._mobLook = mobLook
     onAccent(function()
-        local c = contrast(Theme.Accent)
-        mobTxt.TextColor3 = c
-        if mobIc then if mobIcT then mobIc.TextColor3 = c else mobIc.ImageColor3 = c end end
+        if win.Open or mobHover then mobStroke.Color = Theme.Accent end
+    end)
+    mob.MouseEnter:Connect(function()
+        mobHover = true
+        mobLook()
+        tween(mobScale, { Scale = 1.03 }, 0.15)
+    end)
+    mob.MouseLeave:Connect(function()
+        mobHover = false
+        mobLook()
+        tween(mobScale, { Scale = 1 }, 0.15)
     end)
     win.MobileButton = mob
     do
         local dragging, moved, sp, st
-        connect(mob.InputBegan, function(i) if isPress(i) then dragging, moved, sp, st = true, false, ptr(i), mob.Position end end)
+        connect(mob.InputBegan, function(i)
+            if isPress(i) then
+                dragging, moved, sp, st = true, false, ptr(i), mob.Position
+                tween(mobScale, { Scale = 0.95 }, 0.1)
+            end
+        end)
         connect(UIS.InputChanged, function(i)
             if dragging and isMove(i) then
                 local d = ptr(i) - sp
                 if d.Magnitude > 6 then moved = true end
-                if moved then mob.Position = UDim2.new(st.X.Scale, st.X.Offset + d.X, st.Y.Scale, st.Y.Offset + d.Y) end
+                if moved then
+                    local gs, ms = Gui.AbsoluteSize, mob.AbsoluteSize
+                    local nx = st.X.Scale * gs.X + st.X.Offset + d.X
+                    local ny = st.Y.Scale * gs.Y + st.Y.Offset + d.Y
+                    nx = math.clamp(nx, 8, math.max(8, gs.X - ms.X - 8))
+                    ny = math.clamp(ny, 8, math.max(8, gs.Y - ms.Y - 8))
+                    mob.Position = UDim2.fromOffset(math.floor(nx + 0.5), math.floor(ny + 0.5))
+                end
             end
         end)
         connect(UIS.InputEnded, function(i)
             if dragging and isPress(i) then
                 dragging = false
-                if not moved then win:Toggle() end
+                tween(mobScale, { Scale = mobHover and 1.03 or 1 }, 0.15)
+                if moved then
+                    local p = mob.Position
+                    local latest = Library:LoadPrefs()
+                    latest["MobileButtonPos"] = { p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset }
+                    Library:SavePrefs(latest)
+                else
+                    win:Toggle()
+                end
             end
         end)
     end
@@ -4028,6 +4074,7 @@ function Window:Toggle(state)
     if state == self.Open then return end
     self.Open = state
     if self._barLook then self._barLook() end
+    if self._mobLook then self._mobLook() end
     self.Effects.OnToggle(state)
     self.Art.OnToggle(state)
     self.MenuArt.OnToggle(state)
