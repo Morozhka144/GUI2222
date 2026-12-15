@@ -158,6 +158,8 @@ local Theme = {
     Bad = rgb(255, 77, 95),
     Info = rgb(70, 160, 255),
 }
+local BASE_THEME = {}
+for k, v in pairs(Theme) do BASE_THEME[k] = v end
 Library.Theme = Theme
 
 -- surface palettes for Customization > Theme; the accent stays the player's own
@@ -215,6 +217,8 @@ local function initState()
     Library._artMissing, Library._artIds = {}, {}
     -- look knobs (Customization tab): animation speed, corner roundness, text size, second gradient color
     Library._AnimSpeed, Library._Round, Library._TextScale, Library._Accent2 = 1, 1, 1, nil
+    FONT = DEFAULT_FONT
+    for k, v in pairs(BASE_THEME) do Theme[k] = v end
 end
 initState()
 
@@ -545,7 +549,7 @@ end
 
 local function rawGet(url)
     local ok, r = pcall(function() return game:HttpGet(url) end)
-    if ok and type(r) == "string" then return r end
+    if ok and type(r) == "string" and #r > 0 then return r end
     local req = request or http_request or (syn and syn.request)
     if req then
         local ok2, res = pcall(req, { Url = url, Method = "GET" })
@@ -719,8 +723,8 @@ end
 Library.Encode, Library.Decode = encode, decode
 
 local function sanitize(n)
-    n = tostring(n or ""):gsub("[^%w%-%_ ]", "")
-    return (n:gsub("^%s+", ""):gsub("%s+$", ""))
+    n = tostring(n or ""):gsub("[%c<>:\"/\\|%?%*]", "")
+    return (n:gsub("^[%s%.]+", ""):gsub("[%s%.]+$", ""))
 end
 
 function Library:_Register(flag, getter, setter)
@@ -782,7 +786,8 @@ function Library:DeleteConfig(name)
     name = sanitize(name)
     local p = self:_CfgDir() .. "/" .. name .. ".json"
     if not FS.isfile(p) then return false end
-    FS.del(p)
+    local ok = FS.del(p)
+    if FS.isfile(p) or not ok then return false end
     if self:GetAutoLoad() == nil then self:ClearAutoLoad() end
     return true
 end
@@ -804,8 +809,8 @@ function Library:SetAutoLoad(name)
     return FS.write(self:_CfgDir() .. "/_autoload.txt", name)
 end
 function Library:GetAutoLoad()
-    local n = FS.read(self:_CfgDir() .. "/_autoload.txt")
-    if n and n ~= "" and FS.isfile(self:_CfgDir() .. "/" .. n .. ".json") then return n end
+    local n = sanitize(FS.read(self:_CfgDir() .. "/_autoload.txt"))
+    if n ~= "" and FS.isfile(self:_CfgDir() .. "/" .. n .. ".json") then return n end
     return nil
 end
 function Library:ClearAutoLoad()
@@ -818,10 +823,18 @@ function Library:LoadAutoLoad()
 end
 
 function Library:ExportConfig()
-    return "MLUMINA1:" .. b64enc(HttpService:JSONEncode(encode(self:GetConfig())))
+    local ok, json = pcall(HttpService.JSONEncode, HttpService, encode(self:GetConfig()))
+    if not ok then return nil, tostring(json) end
+    return "MLUMINA1:" .. b64enc(json)
 end
 function Library:ImportConfig(str)
-    str = tostring(str or ""):gsub("%s", ""):gsub("^MLUMINA1:", "")
+    str = tostring(str or "")
+    local payload = str:match("MLUMINA1:([A-Za-z0-9+/=%s]+)")
+    if payload then
+        str = payload:gsub("%s", "")
+    else
+        str = str:gsub("%s", ""):gsub("^MLUMINA1:", "")
+    end
     local ok, data = pcall(function() return HttpService:JSONDecode(b64dec(str)) end)
     if not ok or type(data) ~= "table" then return false, "Invalid config string" end
     return self:ApplyConfig(data)
@@ -1053,18 +1066,28 @@ end
 
 function Library:ServerHop()
     local w = self.Window
-    local body = httpGet(("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(game.PlaceId))
-    if not body then
+    local candidates, cursor = {}, nil
+    local fetched = false
+    for _ = 1, 5 do
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s"):format(game.PlaceId, cursor and ("&cursor=" .. cursor) or "")
+        local body = httpGet(url)
+        if not body then break end
+        local ok, data = pcall(HttpService.JSONDecode, HttpService, body)
+        if not ok or type(data) ~= "table" or not data.data then break end
+        fetched = true
+        for _, s in ipairs(data.data) do
+            if s.id ~= game.JobId and s.playing and s.maxPlayers and s.playing < s.maxPlayers then
+                table.insert(candidates, s)
+            end
+        end
+        cursor = data.nextPageCursor
+        if not cursor or #candidates >= 20 then break end
+    end
+    if not fetched then
         if w then w:Notify({ Title = "Server Hop", Text = "Failed to fetch server list", Type = "error" }) end
         return
     end
-    local ok, data = pcall(HttpService.JSONDecode, HttpService, body)
-    local pick
-    if ok and data and data.data then
-        for _, s in ipairs(data.data) do
-            if s.id ~= game.JobId and s.playing and s.maxPlayers and s.playing < s.maxPlayers then pick = s break end
-        end
-    end
+    local pick = #candidates > 0 and candidates[math.random(1, #candidates)] or nil
     if not pick then
         if w then w:Notify({ Title = "Server Hop", Text = "No suitable server found", Type = "warning" }) end
         return
@@ -1116,13 +1139,15 @@ local function createBind(spec)
         if not self.Key and self.Mode == "Hold" then self:_fire(false) end
         Library:_HudRefresh()
     end
-    function B:SetMode(m, silent)
+    function B:SetMode(m, silent, noFire)
         if not MODE_LETTER[m] then return end
         local old = self.Mode
         self.Mode = m
         label()
-        if old == "Always" and m ~= "Always" then self:_fire(false) end
-        if m == "Always" then self:_fire(true) elseif m == "Hold" then self:_fire(false) end
+        if not noFire then
+            if old == "Always" and m ~= "Always" then self:_fire(false) end
+            if m == "Always" then self:_fire(true) elseif m == "Hold" then self:_fire(false) end
+        end
         if not silent and spec.OnMode then call(spec.OnMode, m) end
         Library:_HudRefresh()
     end
@@ -1717,6 +1742,10 @@ local function createSection(tab, colFrame, cfg)
     local HEAD = 44
     -- explicit height (not AutomaticSize): AutomaticSize also counts the clipped content, so a collapsed card would keep its full height
     local frame = new("Frame", { Parent = colFrame, LayoutOrder = #tab.Sections + 1, Size = UDim2.new(1, 0, 0, HEAD), BackgroundColor3 = Theme.Card, ClipsDescendants = true }, { corner(12), stroke(WHITE, 0.93) })
+    if tab.Window.Opacity and tab.Window.Opacity < 1 then
+        frame:SetAttribute("Glass", true)
+        frame.BackgroundTransparency = (1 - tab.Window.Opacity) * 0.7
+    end
     new("UIGradient", { Parent = frame, Rotation = 90, Color = ColorSequence.new(rgb(255, 255, 255), rgb(205, 205, 215)) })
     sec.Frame = frame
     local header = new("TextButton", { Parent = frame, Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Text = "" })
@@ -1896,6 +1925,7 @@ function Section:AddToggle(cfg)
 
     local obj = { Value = false }
     local listeners = {}
+    local dirty = false
     local function knobPos() return obj.Value and UDim2.new(0, 40 - 3 - 16, 0.5, 0) or UDim2.new(0, 3, 0.5, 0) end
     onAccent(function() if obj.Value then knob.BackgroundColor3 = contrast(Theme.Accent) end end)
     local function render(anim)
@@ -1906,6 +1936,7 @@ function Section:AddToggle(cfg)
         if iconObj then tintIcon(iconObj, iconText, obj.Value and Theme.Accent or Theme.Sub, t) end
     end
     local function set(v, silent)
+        dirty = true
         v = v and true or false
         if v == obj.Value then return end
         obj.Value = v
@@ -1918,6 +1949,7 @@ function Section:AddToggle(cfg)
         obj.Value = true
         render(false)
         task.defer(function()
+            if dirty or not obj.Value then return end
             for _, f in ipairs(listeners) do call(f, true) end
             call(cfg.Callback, true)
         end)
@@ -1972,7 +2004,7 @@ function Section:AddToggle(cfg)
         connect(swatch.MouseButton1Click, function()
             win:_OpenColorPopup(swatch, function() return color end, function(c) color = c swatch.BackgroundColor3 = c call(c2.Callback, c) end)
         end)
-        local f2 = (not c2.NoConfig) and uniqueFlag(c2.Flag or ((flag or name) .. "_Color")) or nil
+        local f2 = (not c2.NoConfig and (c2.Flag or not cfg.NoConfig)) and uniqueFlag(c2.Flag or ((flag or name) .. "_Color")) or nil
         if f2 then Library:_Register(f2, function() return color end, function(v) cset(v) end) end
         return API(ref, { Set = cset, Get = function() return color end })
     end
@@ -1987,12 +2019,12 @@ function Section:AddToggle(cfg)
         })
         bind.Active = obj.Value
         table.insert(listeners, function(v) bind.Active = v Library:_HudRefresh() end)
-        local f2 = (not c2.NoConfig) and uniqueFlag((flag or name) .. "_Key") or nil
+        local f2 = (not c2.NoConfig and (c2.Flag or not cfg.NoConfig)) and uniqueFlag(c2.Flag or ((flag or name) .. "_Key")) or nil
         if f2 then
             Library:_Register(f2, function() return { Key = bind.Key or "None", Mode = bind.Mode } end, function(v)
                 if type(v) == "table" then
                     bind:SetKey(v.Key, true)
-                    if v.Mode then bind:SetMode(v.Mode, true) end
+                    if v.Mode then bind:SetMode(v.Mode, true, true) end
                 end
             end)
         end
@@ -2361,8 +2393,8 @@ function Section:AddKeybind(cfg)
     if flag then
         Library:_Register(flag, function() return { Key = bind.Key or "None", Mode = bind.Mode } end, function(v)
             if type(v) == "table" then
-                bind:SetKey(v.Key)
-                if v.Mode and not cfg.NoBind then bind:SetMode(v.Mode) end
+                bind:SetKey(v.Key, true)
+                if v.Mode and not cfg.NoBind then bind:SetMode(v.Mode, true) end
             end
         end)
     end
@@ -3000,7 +3032,10 @@ function Library:_ArtAsset(entry, dir)
     local path
     if img:find("^https?://") then
         -- outside the repo: downloaded once, never re-checked
-        path = self.Folder .. "/" .. dir .. "/" .. ((img:gsub("[?#].*$", "")):match("[^/]+$") or "art.png")
+        local h = 0
+        for i = 1, #img do h = (h * 31 + img:byte(i)) % 2147483647 end
+        local base = (img:gsub("[?#].*$", "")):match("[^/]+$") or "art.png"
+        path = self.Folder .. "/" .. dir .. "/" .. tostring(h) .. "_" .. base
         if not FS.isfile(path) and not self._artMissing[img] then
             local body = httpGet(img)
             if isImage(body) then
@@ -3144,7 +3179,9 @@ local function buildArt(win, cfg, kind)
         A.Name, A.Current = tostring(name), nil
         if A.Name == "Random" then
             A.Current = A.PickRandom()
+            A._fresh = true
         else
+            A._fresh = false
             for _, e in ipairs(A.List) do if e.Name == A.Name then A.Current = e end end
         end
         render()
@@ -3191,6 +3228,14 @@ local function buildArt(win, cfg, kind)
         Library[base] = list
         local dd = win.Prefs and win.Prefs[A.Pref]
         if dd then dd.Refresh(A.Names(), true) end
+        if A.Dir == "Art" then
+            local pic = win.Prefs and win.Prefs["Picture"]
+            if pic then
+                local opts = { "Off" }
+                for _, e in ipairs(list) do table.insert(opts, e.Name) end
+                pic.Refresh(opts, true)
+            end
+        end
         -- the saved choice may be a picture that only now appeared; a slot that just disappeared falls back to Random
         local still = false
         for _, e in ipairs(list) do if e == A.Current then still = true end end
@@ -3232,8 +3277,14 @@ local function buildArt(win, cfg, kind)
     function A.OnToggle(open)
         if A.Always then return end
         if open and A.Name == "Random" then
-            A.Current = A.PickRandom()
-            render()
+            if A._fresh then
+                A._fresh = false
+            else
+                A.Current = A.PickRandom()
+                render()
+            end
+        elseif not open then
+            A._fresh = false
         end
         if not A.Current then return end
         if open then
@@ -3292,14 +3343,56 @@ function Library:CreateWindow(cfg)
     win.NotifySound = cfg.NotifySound ~= false
     -- the shared menu preferences that matter before the Settings tab exists
     local prefs = Library:LoadPrefs()
+    -- apply saved look preferences before building UI / splash so nothing flashes in the default theme
+    if type(prefs["Theme"]) == "string" then
+        for _, t in ipairs(Library.Themes) do
+            if t.Name == prefs["Theme"] then
+                for _, k in ipairs(THEME_KEYS) do Theme[k] = t[k] end
+                win.ThemeName = t.Name
+                break
+            end
+        end
+    end
+    local savedAccent = parseColor(decode(prefs["Custom Accent"]))
+    if savedAccent then
+        Theme.Accent = savedAccent
+    elseif type(prefs["Accent Color"]) == "string" then
+        for _, a in ipairs(Library.Accents) do
+            if a[1] == prefs["Accent Color"] then Theme.Accent = a[2] break end
+        end
+    end
+    if prefs["Gradient Accent"] == true then
+        Library._Accent2 = parseColor(decode(prefs["Gradient Color"])) or rgb(80, 200, 255)
+    end
+    if tonumber(prefs["Corner Roundness"]) then Library._Round = math.clamp(tonumber(prefs["Corner Roundness"]) / 100, 0, 2.5) end
+    if tonumber(prefs["Text Size"]) then Library._TextScale = math.clamp(tonumber(prefs["Text Size"]) / 100, 0.8, 1.25) end
+    if tonumber(prefs["Animation Speed"]) then Library._AnimSpeed = math.clamp(tonumber(prefs["Animation Speed"]) / 100, 0.3, 3) end
+    local initScale = DEF_SCALE
+    if prefs["UI Scale"] ~= nil then
+        local sNum = tonumber((tostring(prefs["UI Scale"]):gsub("%%", "")))
+        if sNum then initScale = math.clamp(sNum / 100, 0.5, 1.5) end
+    end
+    if prefs["Menu Toggle"] == "None" then
+        win.ToggleKey = nil
+    elseif prefs["Menu Toggle"] ~= nil then
+        local tk = resolveKey(decode(prefs["Menu Toggle"]))
+        if tk then win.ToggleKey = tk end
+    end
     -- the saved font goes in before anything is built, so nothing has to be re-fonted on start
     FONT = fontFamily(prefs["Font"] or cfg.Font or "") or DEFAULT_FONT
     win.LoaderSound = cfg.LoaderSound ~= false
     if type(prefs["Startup Sound (Loader)"]) == "boolean" then win.LoaderSound = prefs["Startup Sound (Loader)"] end
+    if type(prefs["Notification Sound"]) == "boolean" then win.NotifySound = prefs["Notification Sound"] end
     win.NotifySoundName = cfg.NotifySoundName or "Nya"
+    if type(prefs["Sound Type"]) == "string" and table.find(Library.SoundNames, prefs["Sound Type"]) then win.NotifySoundName = prefs["Sound Type"] end
     win.NotifySoundVolume = cfg.NotifySoundVolume or 0.5
+    if tonumber(prefs["Sound Volume"]) then win.NotifySoundVolume = math.clamp(tonumber(prefs["Sound Volume"]) / 100, 0, 1) end
     win.BlurEnabled = cfg.Blur ~= false
-    win.BarWidth = BAR_W
+    if type(prefs["Background Blur"]) == "boolean" then win.BlurEnabled = prefs["Background Blur"] end
+    if type(prefs["Open Style"]) == "string" then win.OpenStyle = prefs["Open Style"] end
+    if type(prefs["Tab Animation"]) == "string" then win.TabAnim = prefs["Tab Animation"] end
+    win.Opacity = tonumber(prefs["Window Opacity"]) and math.clamp(tonumber(prefs["Window Opacity"]) / 100, 0.2, 1) or 1
+    win.BarWidth = tonumber(prefs["Bar Width"]) and math.clamp(tonumber(prefs["Bar Width"]), 40, 600) or BAR_W
     win.Tabs, win.Open = {}, false
     win._search, win._ui, win._top = {}, {}, {}
     win._unread = 0
@@ -3315,11 +3408,12 @@ function Library:CreateWindow(cfg)
     win.Blur = new("BlurEffect", { Name = "MoroEliteBlur", Size = 0, Parent = Lighting })
 
     local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
-    local Root = new("Frame", { Name = "Root", Parent = Gui, BackgroundTransparency = 1, Visible = false, ZIndex = 2, Size = UDim2.fromOffset(DEF_W, DEF_H), Position = UDim2.fromOffset(vp.X / 2 - DEF_W * DEF_SCALE / 2, vp.Y / 2 - DEF_H * DEF_SCALE / 2) })
+    local Root = new("Frame", { Name = "Root", Parent = Gui, BackgroundTransparency = 1, Visible = false, ZIndex = 2, Size = UDim2.fromOffset(DEF_W, DEF_H), Position = UDim2.fromOffset(vp.X / 2 - DEF_W * initScale / 2, vp.Y / 2 - DEF_H * initScale / 2) })
     win.Root = Root
-    Library._Scale = DEF_SCALE
-    win.RootScale = new("UIScale", { Parent = Root, Scale = DEF_SCALE })
+    Library._Scale = initScale
+    win.RootScale = new("UIScale", { Parent = Root, Scale = initScale })
     local Shadow = shadow(Root, 160, 1)
+    Shadow:SetAttribute("NoTheme", true)
     local AccentGlow = new("ImageLabel", {
         Parent = Root, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, 140, 1, 140),
         Image = IMG_GLOW, ImageTransparency = 1, ZIndex = 0,
@@ -3716,7 +3810,11 @@ function Library:CreateWindow(cfg)
     win.OpenBar = bar
 
     -- Bar (default) / Button / Off; cfg.MobileButton from older scripts still maps onto it
-    win:SetOpenControl(cfg.OpenControl or (cfg.MobileButton == true and "Button") or (cfg.MobileButton == false and "Off") or "Bar")
+    win:SetOpenControl(prefs["Open Control"] or cfg.OpenControl or (cfg.MobileButton == true and "Button") or (cfg.MobileButton == false and "Off") or "Bar")
+    if win.Opacity < 1 then
+        win.Canvas.BackgroundTransparency = 1 - win.Opacity
+        win._side.BackgroundTransparency = 1 - win.Opacity
+    end
 
     ------------------------------------------------------------------
     -- Input
@@ -4171,13 +4269,12 @@ function Window:SetTheme(name)
     for _, k in ipairs(THEME_KEYS) do map[hex(Theme[k])] = th[k] end
     for _, k in ipairs(THEME_KEYS) do Theme[k] = th[k] end
     self.ThemeName = th.Name
-    local n = 0
     local function swap(o, prop)
         local c = map[hex(o[prop])]
         if c then o[prop] = c end
     end
-    task.spawn(function()
-        for _, d in ipairs(self.Gui:GetDescendants()) do
+    for _, d in ipairs(self.Gui:GetDescendants()) do
+        if not d:GetAttribute("NoTheme") then
             if d:IsA("GuiObject") then
                 swap(d, "BackgroundColor3")
                 if TEXT_CLASSES[d.ClassName] then
@@ -4191,11 +4288,10 @@ function Window:SetTheme(name)
             elseif d:IsA("UIStroke") then
                 swap(d, "Color")
             end
-            n += 1
-            if n % 400 == 0 then task.wait() end
         end
-        self:SetOpacity(self.Opacity or 1)
-    end)
+    end
+    Library:SetAccent(Theme.Accent)
+    self:SetOpacity(self.Opacity or 1)
 end
 
 -- window glass: 1 = solid, lower lets the game show through the background, sidebar and cards
@@ -4275,6 +4371,7 @@ function Window:SetWindowBackground(src)
         img.Image = id
         -- tall art stands on the right like a character, anything else fills the window
         if entry.Ratio and entry.Ratio < 1 then
+            self._bgRatio.AspectRatio = entry.Ratio
             self._bgRatio.Parent = img
             img.ScaleType = Enum.ScaleType.Fit
             img.Size = UDim2.fromScale(5, 1)
@@ -4391,8 +4488,9 @@ function Window:_SetupMusic()
         end
         table.sort(M.List)
         local dd = self.Prefs and self.Prefs["Menu Music"]
+        local prev = M.Name
         if dd then dd.Refresh(names(), true) end
-        if M.Name ~= "Off" then play() end
+        if M.Name ~= "Off" and M.Name == prev then play() end
     end)
 end
 
@@ -4443,7 +4541,10 @@ function Window:_SetUIScale(n)
     tween(self.Root, { Position = UDim2.new(pos.X.Scale, pos.X.Offset + self.Size.X * (old - n) / 2, pos.Y.Scale, pos.Y.Offset + self.Size.Y * (old - n) / 2) }, 0.35)
     local tw = tween(self.RootScale, { Scale = n }, 0.35)
     tw.Completed:Once(function()
-        for _, t in ipairs(self.Tabs) do for _, s in ipairs(t.Sections) do s.Sync() end end
+        for _, t in ipairs(self.Tabs) do
+            for _, s in ipairs(t.Sections) do s.Sync() end
+            if t._layoutSubs then t._layoutSubs() end
+        end
         self:_MovePill(false)
     end)
 end
@@ -4930,9 +5031,12 @@ function Window:AddConfigsTab()
     local sec = L:CreateSection({ Name = "Configuration", Icon = "save" })
     local more = R:CreateSection({ Name = "More Actions", Icon = "list-checks" })
     local share = R:CreateSection({ Name = "Share", Icon = "share-2", Collapsible = true })
-    local selected, newName
+    if not writefile or not readfile then
+        sec:AddLabel('<font color="#FFBA3C">File system API unavailable (configs will not persist)</font>')
+    end
+    local selected
 
-    local nameBox = sec:AddTextbox({ Name = "Config Name", Tooltip = "Name for a new config", Placeholder = "my config", NoConfig = true, Callback = function(t) newName = t end })
+    local nameBox = sec:AddTextbox({ Name = "Config Name", Tooltip = "Name for a new config", Placeholder = "my config", NoConfig = true })
     local dropdown
     local autoLbl = more:AddLabel("Auto-Load: None")
     local function refreshAuto()
@@ -4942,7 +5046,12 @@ function Window:AddConfigsTab()
     local function refreshList(keep)
         local list = Library:GetConfigs()
         dropdown.Refresh(list, true)
-        if keep and table.find(list, keep) then dropdown.Set(keep, true) selected = keep end
+        if keep and table.find(list, keep) then
+            dropdown.Set(keep, true)
+            selected = keep
+        elseif selected and not table.find(list, selected) then
+            selected = nil
+        end
         refreshAuto()
     end
     local function need()
@@ -4950,17 +5059,28 @@ function Window:AddConfigsTab()
         return true
     end
     sec:AddButton({ Name = "Create Config", Tooltip = "Saves all current settings as a new config for this game", Icon = "plus", Primary = true, NoFastMenu = true, Callback = function()
-        local n = sanitize(newName or nameBox.Get())
+        local n = sanitize(nameBox.Get())
         if n == "" then self:Notify({ Title = "Configs", Text = "Enter a config name", Type = "warning" }) return end
+        if table.find(Library:GetConfigs(), n) then
+            self:Notify({ Title = "Configs", Text = "Config '" .. n .. "' already exists (use Overwrite)", Type = "warning" })
+            return
+        end
         local ok, err = Library:SaveConfig(n)
         if ok then
+            nameBox.Set("", true)
             self:Notify({ Title = "Configs", Text = "Created '" .. n .. "'", Type = "success" })
             refreshList(n)
         else
             self:Notify({ Title = "Configs", Text = tostring(err), Type = "error" })
         end
     end })
-    dropdown = sec:AddDropdown({ Name = "Select Config", Tooltip = "Pick a saved config to load, overwrite or delete", Options = Library:GetConfigs(), NoConfig = true, Callback = function(v) selected = v end })
+    local cfgList = Library:GetConfigs()
+    dropdown = sec:AddDropdown({ Name = "Select Config", Tooltip = "Pick a saved config to load, overwrite or delete", Options = cfgList, NoConfig = true, Callback = function(v) selected = v end })
+    local initAuto = Library:GetAutoLoad()
+    if initAuto and table.find(cfgList, initAuto) then
+        dropdown.Set(initAuto, true)
+        selected = initAuto
+    end
     sec:AddButton({ Name = "Load", Tooltip = "Applies the selected config", Icon = "download", NoFastMenu = true, Callback = function()
         if not need() then return end
         local ok, err = Library:LoadConfig(selected)
@@ -4969,10 +5089,14 @@ function Window:AddConfigsTab()
     sec:AddButton({ Name = "Delete", Tooltip = "Removes the selected config file", Icon = "trash-2", NoFastMenu = true, Callback = function()
         if not need() then return end
         local n = selected
-        Library:DeleteConfig(n)
-        selected = nil
-        refreshList()
-        self:Notify({ Title = "Configs", Text = "Deleted '" .. n .. "'", Type = "success" })
+        local ok = Library:DeleteConfig(n)
+        if ok then
+            selected = nil
+            refreshList()
+            self:Notify({ Title = "Configs", Text = "Deleted '" .. n .. "'", Type = "success" })
+        else
+            self:Notify({ Title = "Configs", Text = "Failed to delete '" .. n .. "'", Type = "error" })
+        end
     end })
 
     more:AddButton({ Name = "Overwrite", Tooltip = "Saves current settings into the selected config", Icon = "save", NoFastMenu = true, Callback = function()
@@ -4995,7 +5119,11 @@ function Window:AddConfigsTab()
 
     local importBox = share:AddTextbox({ Name = "Import String", Tooltip = "Paste a config code someone shared with you", Placeholder = "MLUMINA1:...", NoConfig = true })
     share:AddButton({ Name = "Export to Clipboard", Icon = "copy", NoFastMenu = true, Tooltip = "Copies the current settings as a shareable string", Callback = function()
-        local s = Library:ExportConfig()
+        local s, err = Library:ExportConfig()
+        if not s then
+            self:Notify({ Title = "Configs", Text = "Export failed: " .. tostring(err), Type = "error" })
+            return
+        end
         local sc = setclipboard or toclipboard
         if sc then
             pcall(sc, s)
@@ -5005,12 +5133,16 @@ function Window:AddConfigsTab()
             self:Notify({ Title = "Configs", Text = "No clipboard support - string placed in the box", Type = "warning" })
         end
     end })
-    share:AddButton({ Name = "Import from Clipboard", Icon = "clipboard-paste", NoFastMenu = true, Tooltip = "Reads the clipboard (or the Import String box)", Callback = function()
+    share:AddButton({ Name = "Import from Clipboard", Icon = "clipboard-paste", NoFastMenu = true, Tooltip = "Reads the clipboard (or the Import String box if clipboard has no config)", Callback = function()
         local str
         local gc = getclipboard or readclipboard
         if gc then local ok, r = pcall(gc) if ok and type(r) == "string" then str = r end end
         if not str or not str:find("MLUMINA1:", 1, true) then str = importBox.Get() end
         local ok, err = Library:ImportConfig(str)
+        self:Notify({ Title = "Configs", Text = ok and "Config imported" or tostring(err), Type = ok and "success" or "error" })
+    end })
+    share:AddButton({ Name = "Import from Box", Icon = "file-input", NoFastMenu = true, Tooltip = "Imports the string pasted into the Import String box above", Callback = function()
+        local ok, err = Library:ImportConfig(importBox.Get())
         self:Notify({ Title = "Configs", Text = ok and "Config imported" or tostring(err), Type = ok and "success" or "error" })
     end })
 
@@ -5019,7 +5151,15 @@ function Window:AddConfigsTab()
         if Library.Window == self and not self._autoloaded then
             self._autoloaded = true
             local a = Library:GetAutoLoad()
-            if a and Library:LoadConfig(a) then self:Notify({ Title = "Configs", Text = "Auto-loaded '" .. a .. "'", Type = "success" }) end
+            if a then
+                local ok, err = Library:LoadConfig(a)
+                if ok then
+                    refreshList(a)
+                    self:Notify({ Title = "Configs", Text = "Auto-loaded '" .. a .. "'", Type = "success" })
+                else
+                    self:Notify({ Title = "Configs", Text = "Auto-load '" .. a .. "' failed: " .. tostring(err), Type = "error" })
+                end
+            end
         end
     end)
     return tab
@@ -5037,7 +5177,7 @@ function Window:AddSettingsTab()
     -- menu preferences are shared by every script that uses MoroElite on this executor: saved on each change
     -- to <Folder>/Settings.json and kept out of per-game configs. Fast Menu, Keybind List and Teleport stay per script.
     local stored = Library:LoadPrefs()
-    local prefEls, prefsReady, saveQueued = {}, false, false
+    local prefEls, isBind, prefsReady, saveQueued = {}, {}, false, false
     -- saved dropdown choices whose option isn't listed yet (music tracks and repo art arrive later): applied
     -- once the list refreshes, and never overwritten by the default in the meantime
     local pending = {}
@@ -5047,11 +5187,17 @@ function Window:AddSettingsTab()
         saveQueued = true
         task.delay(0.4, function()
             saveQueued = false
+            local latest = Library:LoadPrefs()
             for name, el in pairs(prefEls) do
-                local ok, v = pcall(el.Get)
-                if ok and v ~= nil and pending[name] == nil then stored[name] = encode(v) end
+                if pending[name] == nil then
+                    local ok, v = pcall(el.Get)
+                    if ok then
+                        if v ~= nil then latest[name] = encode(v)
+                        elseif isBind[name] then latest[name] = "None" end
+                    end
+                end
             end
-            Library:SavePrefs(stored)
+            Library:SavePrefs(latest)
         end)
     end
     local function pref(sec, method, cfg)
@@ -5059,7 +5205,10 @@ function Window:AddSettingsTab()
         local name = cfg.Name
         local cb, ccb = cfg.Callback, cfg.ChangedCallback
         cfg.Callback = function(...) pending[name] = nil call(cb, ...) savePrefs() end
-        if method == "AddKeybind" then cfg.ChangedCallback = function(...) call(ccb, ...) savePrefs() end end
+        if method == "AddKeybind" then
+            isBind[name] = true
+            cfg.ChangedCallback = function(...) call(ccb, ...) savePrefs() end
+        end
         local el = sec[method](sec, cfg)
         prefEls[name] = el
         if stored[name] ~= nil then
@@ -5088,11 +5237,11 @@ function Window:AddSettingsTab()
 
     -- Interface
     local iface = L:CreateSection({ Name = "Interface", Icon = "monitor" })
-    pref(iface, "AddDropdown", { Name = "UI Scale", Tooltip = "Size of the whole menu", Options = { "50%", "75%", "100%", "125%", "150%" }, Default = (DEF_SCALE * 100) .. "%", Callback = function(v)
+    pref(iface, "AddDropdown", { Name = "UI Scale", Tooltip = "Size of the whole menu", Options = { "50%", "75%", "100%", "125%", "150%" }, Default = math.floor(Library._Scale * 100 + 0.5) .. "%", Callback = function(v)
         win:_SetUIScale((tonumber((tostring(v):gsub("%%", ""))) or 100) / 100)
     end })
     ui.MenuBind = pref(iface, "AddKeybind", { Name = "Menu Toggle", Tooltip = "Key that opens and closes the menu", Default = self.ToggleKey, NoBind = true, ChangedCallback = function(k)
-        if k then win.ToggleKey = k end
+        win.ToggleKey = k
     end })
     pref(iface, "AddDropdown", { Name = "Open Control", Options = { "Bar", "Button", "Off" }, Default = win.OpenControl, Tooltip = "How to open the menu without a keyboard", Callback = function(v)
         if v == win.OpenControl then return end
@@ -5104,7 +5253,7 @@ function Window:AddSettingsTab()
     -- Fast Menu
     local fm = self.FastMenu
     local fsec = L:CreateSection({ Name = "Fast Menu", Icon = "zap", Collapsible = true })
-    fsec:AddToggle({ Name = "Enable Fast Menu", Tooltip = "A small floating panel with the functions you pick below, usable while the menu is closed", NoFastMenu = true, Callback = function(v) fm:SetVisible(v) end })
+    fsec:AddToggle({ Name = "Enable Fast Menu", Flag = "_FastMenuEnabled", Tooltip = "A small floating panel with the functions you pick below, usable while the menu is closed", NoFastMenu = true, Callback = function(v) fm:SetVisible(v) end })
     local selFunc = fsec:AddMultiDropdown({ Name = "Select Functions", Tooltip = "Toggles to show in the Fast Menu", Options = Library._FastToggleOrder, NoConfig = true, Placeholder = "None", Callback = function(v) fm.SelToggles = v fm:Refresh() end })
     local selBtn = fsec:AddMultiDropdown({ Name = "Select Buttons", Tooltip = "Buttons to show in the Fast Menu", Options = Library._FastButtonOrder, NoConfig = true, Placeholder = "None", Callback = function(v) fm.SelButtons = v fm:Refresh() end })
     local function syncSel()
@@ -5116,13 +5265,13 @@ function Window:AddSettingsTab()
     fm.OnSel = syncSel
     table.insert(Library._FastChanged, syncSel)
     syncSel()
-    fsec:AddSlider({ Name = "Menu Scale", Tooltip = "Size of the Fast Menu", Min = 50, Max = 150, Default = 100, Suffix = "%", Callback = function(v) fm:SetScale(v / 100) end })
-    fsec:AddToggle({ Name = "Lock Position", Tooltip = "Stops the Fast Menu from being dragged", NoFastMenu = true, Flag = "Fast Menu Lock", Callback = function(v) fm:SetLocked(v) end })
-    fsec:AddButton({ Name = "Reset Position", Tooltip = "Moves the Fast Menu back to its default spot", NoFastMenu = true, Flag = "Fast Menu Reset", Callback = function() fm:SetPosition(UDim2.new(0, 20, 0.3, 0)) end })
+    fsec:AddSlider({ Name = "Menu Scale", Flag = "_FastMenuScale", Tooltip = "Size of the Fast Menu", Min = 50, Max = 150, Default = 100, Suffix = "%", Callback = function(v) fm:SetScale(v / 100) end })
+    fsec:AddToggle({ Name = "Lock Position", Tooltip = "Stops the Fast Menu from being dragged", NoFastMenu = true, Flag = "_FastMenuLock", Callback = function(v) fm:SetLocked(v) end })
+    fsec:AddButton({ Name = "Reset Position", Tooltip = "Moves the Fast Menu back to its default spot", NoFastMenu = true, Callback = function() fm:SetPosition(UDim2.new(0, 20, 0.3, 0)) end })
 
     -- Teleport
     local tsec = R:CreateSection({ Name = "Teleport", Icon = "plane" })
-    ui.ExecuteOnTeleport = tsec:AddToggle({ Name = "Execute on Teleport", Default = self.ExecuteOnTeleport, NoFastMenu = true, Tooltip = "Automatically re-runs the current script after a server change", Callback = function(v)
+    ui.ExecuteOnTeleport = tsec:AddToggle({ Name = "Execute on Teleport", Flag = "_ExecuteOnTeleport", Default = self.ExecuteOnTeleport, NoFastMenu = true, Tooltip = "Automatically re-runs the current script after a server change", Callback = function(v)
         win:SetExecuteOnTeleport(v)
         if v then
             if not getQueueTeleportFn() then
@@ -5132,13 +5281,13 @@ function Window:AddSettingsTab()
             end
         end
     end })
-    ui.TeleportDelay = tsec:AddSlider({ Name = "Execution Delay", Tooltip = "Seconds to wait after a teleport before the script runs again", Min = 0, Max = 30, Default = self.TeleportDelay, Suffix = "s", Decimals = 1, Callback = function(v) win:SetTeleportDelay(v) end })
+    ui.TeleportDelay = tsec:AddSlider({ Name = "Execution Delay", Flag = "_TeleportDelay", Tooltip = "Seconds to wait after a teleport before the script runs again", Min = 0, Max = 30, Default = self.TeleportDelay, Suffix = "s", Decimals = 1, Callback = function(v) win:SetTeleportDelay(v) end })
 
     -- Actions
     local asec = R:CreateSection({ Name = "Actions", Icon = "activity" })
     pref(asec, "AddToggle", { Name = "Anti-AFK", Icon = "coffee", Default = true, NoFastMenu = true, Tooltip = "Prevents the 20-minute idle kick", Callback = function(v) Library:SetAntiAFK(v) end })
     pref(asec, "AddToggle", { Name = "Anti-Lag", Icon = "gauge", NoFastMenu = true, Tooltip = "Low graphics, no shadows/particles/decals, also for newly spawned objects. Turning off keeps what was already simplified until rejoin", Callback = function(v) Library:SetAntiLag(v) end })
-    asec:AddButton({ Name = "Server Hop", Tooltip = "Joins a different server of this game", Icon = "shuffle", Primary = true, NoFastMenu = true, Callback = function()
+    asec:AddButton({ Name = "Server Hop", Tooltip = "Joins a different server of this game", Icon = "shuffle", NoFastMenu = true, Callback = function()
         win:Notify({ Title = "Server Hop", Text = "Searching for a server...", Type = "info" })
         task.spawn(function() Library:ServerHop() end)
     end })
@@ -5146,7 +5295,7 @@ function Window:AddSettingsTab()
         win:Notify({ Title = "Rejoin", Text = "Rejoining...", Type = "info" })
         task.spawn(function() Library:Rejoin() end)
     end })
-    asec:AddButton({ Name = "Unload Menu", Tooltip = "Closes the menu and turns the script's UI off until you run it again", Icon = "power", NoFastMenu = true, Callback = function() Library:Unload() end })
+    asec:AddButton({ Name = "Unload Menu", Tooltip = "Closes the menu and turns the script's UI off until you run it again", Icon = "power", Primary = true, NoFastMenu = true, Callback = function() Library:Unload() end })
 
     -- Notifications
     local nsec = R:CreateSection({ Name = "Notifications", Icon = "bell" })
@@ -5155,10 +5304,10 @@ function Window:AddSettingsTab()
     ui.NotifySoundName = pref(nsec, "AddDropdown", { Name = "Sound Type", Tooltip = "Which sound notifications use (plays a preview)", Options = Library.SoundNames, Default = self.NotifySoundName, Callback = function(v)
         if v then
             win:SetNotifySoundName(v)
-            Library:PlaySound(v, win.NotifySoundVolume)
+            if prefsReady then Library:PlaySound(v, win.NotifySoundVolume) end
         end
     end })
-    ui.NotifySoundVolume = pref(nsec, "AddSlider", { Name = "Sound Volume", Tooltip = "Volume of menu sounds", Min = 0, Max = 100, Default = self.NotifySoundVolume * 100, Suffix = "%", Callback = function(v) win:SetNotifySoundVolume(v) end })
+    ui.NotifySoundVolume = pref(nsec, "AddSlider", { Name = "Sound Volume", Tooltip = "Volume of menu sounds", Min = 0, Max = 100, Default = math.floor(self.NotifySoundVolume * 100 + 0.5), Suffix = "%", Callback = function(v) win:SetNotifySoundVolume(v) end })
     nsec:AddButton({ Name = "Test Notification", Tooltip = "Shows a sample notification", Icon = "bell-ring", NoFastMenu = true, Callback = function()
         win:Notify({ Title = "Test", Text = "Sound: " .. win.NotifySoundName, Type = "success" })
     end })
@@ -5170,10 +5319,10 @@ function Window:AddSettingsTab()
     -- Keybind List
     local kl = self.KeybindList
     local ksec = L:CreateSection({ Name = "Keybind List", Icon = "keyboard", Collapsible = true })
-    ksec:AddToggle({ Name = "Enable Keybind List", Tooltip = "An on-screen list of your bound keys and whether they are on", NoFastMenu = true, Callback = function(v) kl:SetVisible(v) end })
-    ksec:AddSlider({ Name = "HUD Scale", Tooltip = "Size of the Keybind List", Min = 50, Max = 150, Default = 100, Suffix = "%", Callback = function(v) kl:SetScale(v / 100) end })
-    ksec:AddToggle({ Name = "Lock Position", Tooltip = "Stops the Keybind List from being dragged", NoFastMenu = true, Flag = "Keybind List Lock", Callback = function(v) kl:SetLocked(v) end })
-    ksec:AddButton({ Name = "Reset Position", Tooltip = "Moves the Keybind List back to its default spot", NoFastMenu = true, Flag = "Keybind List Reset", Callback = function() kl:SetPosition(UDim2.new(1, -230, 0.3, 0)) end })
+    ksec:AddToggle({ Name = "Enable Keybind List", Flag = "_KeybindListEnabled", Tooltip = "An on-screen list of your bound keys and whether they are on", NoFastMenu = true, Callback = function(v) kl:SetVisible(v) end })
+    ksec:AddSlider({ Name = "HUD Scale", Flag = "_KeybindListScale", Tooltip = "Size of the Keybind List", Min = 50, Max = 150, Default = 100, Suffix = "%", Callback = function(v) kl:SetScale(v / 100) end })
+    ksec:AddToggle({ Name = "Lock Position", Tooltip = "Stops the Keybind List from being dragged", NoFastMenu = true, Flag = "_KeybindListLock", Callback = function(v) kl:SetLocked(v) end })
+    ksec:AddButton({ Name = "Reset Position", Tooltip = "Moves the Keybind List back to its default spot", NoFastMenu = true, Callback = function() kl:SetPosition(UDim2.new(1, -230, 0.3, 0)) end })
 
     -- Customization: everything about how the menu looks
     local ctab = self:CreateTab({ Name = "Customization", Icon = "brush" })
@@ -5186,21 +5335,32 @@ function Window:AddSettingsTab()
     local theme = CL:CreateSection({ Name = "Theme", Icon = "palette" })
     local themeNames = {}
     for _, t in ipairs(Library.Themes) do table.insert(themeNames, t.Name) end
-    pref(theme, "AddDropdown", { Name = "Theme", Options = themeNames, Default = "Black", Tooltip = "Colors of the window, cards and text", Callback = function(v) win:SetTheme(v) end })
+    pref(theme, "AddDropdown", { Name = "Theme", Options = themeNames, Default = win.ThemeName or "Black", Tooltip = "Colors of the window, cards and text", Callback = function(v)
+        if not prefsReady and v == win.ThemeName then return end
+        win:SetTheme(v)
+    end })
     local accNames = {}
     for _, a in ipairs(Library.Accents) do table.insert(accNames, a[1]) end
     local rainbow = false
+    local baseAccent = Theme.Accent
     local customPicker
     pref(theme, "AddDropdown", { Name = "Accent Color", Tooltip = "Main highlight color of the menu", Options = accNames, Default = "White", Callback = function(v)
         for _, a in ipairs(Library.Accents) do
             if a[1] == v then
-                Library:SetAccent(a[2])
+                baseAccent = a[2]
                 if customPicker then customPicker.Set(a[2], true) end
+                if not rainbow and (prefsReady or Theme.Accent ~= a[2]) then Library:SetAccent(a[2]) end
             end
         end
     end })
-    customPicker = pref(theme, "AddColorPicker", { Name = "Custom Accent", Tooltip = "Pick any accent color", Default = Theme.Accent, Callback = function(c) if not rainbow then Library:SetAccent(c) end end })
-    pref(theme, "AddToggle", { Name = "Rainbow Accent", NoFastMenu = true, Tooltip = "Cycles the accent color through the rainbow", Callback = function(v) rainbow = v end })
+    customPicker = pref(theme, "AddColorPicker", { Name = "Custom Accent", Tooltip = "Pick any accent color", Default = Theme.Accent, Callback = function(c)
+        baseAccent = c
+        if not rainbow and (prefsReady or Theme.Accent ~= c) then Library:SetAccent(c) end
+    end })
+    pref(theme, "AddToggle", { Name = "Rainbow Accent", NoFastMenu = true, Tooltip = "Cycles the accent color through the rainbow", Callback = function(v)
+        rainbow = v
+        if not v then Library:SetAccent(customPicker and customPicker.Get() or baseAccent) end
+    end })
     do
         local t = 0
         local acc = 0
@@ -5221,12 +5381,13 @@ function Window:AddSettingsTab()
         Library:SetAccent2(v and gradPicker and gradPicker.Get() or nil)
     end })
     gradPicker = pref(theme, "AddColorPicker", { Name = "Gradient Color", Tooltip = "Second color used when Gradient Accent is on", Default = rgb(80, 200, 255), Callback = function(c) if gradOn then Library:SetAccent2(c) end end })
+    if gradOn then Library:SetAccent2(gradPicker.Get()) end
     pref(theme, "AddDropdown", { Name = "Font", Options = Library:FontNames(), Default = Library:GetFont(), Tooltip = "Menu font (all built-in Roblox fonts)", OptionFont = fontFamily, Callback = function(v) Library:SetFont(v) end })
 
     local wsec = CL:CreateSection({ Name = "Window", Icon = "app-window" })
-    pref(wsec, "AddSlider", { Name = "Window Opacity", Min = 20, Max = 100, Default = 100, Suffix = "%", Tooltip = "Lower lets the game show through the menu (looks like glass with Background Blur)", Callback = function(v) win:SetOpacity(v / 100) end })
-    pref(wsec, "AddSlider", { Name = "Corner Roundness", Min = 0, Max = 250, Default = 100, Suffix = "%", Tooltip = "0% square, 100% as designed", Callback = function(v) win:SetRoundness(v / 100) end })
-    pref(wsec, "AddSlider", { Name = "Text Size", Tooltip = "Size of all text in the menu", Min = 80, Max = 125, Default = 100, Suffix = "%", Callback = function(v) win:SetTextScale(v / 100) end })
+    pref(wsec, "AddSlider", { Name = "Window Opacity", Min = 20, Max = 100, Default = math.floor((win.Opacity or 1) * 100 + 0.5), Suffix = "%", Tooltip = "Lower lets the game show through the menu (looks like glass with Background Blur)", Callback = function(v) win:SetOpacity(v / 100) end })
+    pref(wsec, "AddSlider", { Name = "Corner Roundness", Min = 0, Max = 250, Default = math.floor(Library._Round * 100 + 0.5), Suffix = "%", Tooltip = "0% square, 100% as designed", Callback = function(v) win:SetRoundness(v / 100) end })
+    pref(wsec, "AddSlider", { Name = "Text Size", Tooltip = "Size of all text in the menu", Min = 80, Max = 125, Default = math.floor(Library._TextScale * 100 + 0.5), Suffix = "%", Callback = function(v) win:SetTextScale(v / 100) end })
     pref(wsec, "AddDropdown", { Name = "Sidebar Side", Tooltip = "Put the tab list on the left or right", Options = { "Left", "Right" }, Default = "Left", Callback = function(v) win:SetSidebarSide(v) end })
     pref(wsec, "AddSlider", { Name = "Sidebar Width", Tooltip = "Width of the tab list", Min = 150, Max = 320, Default = SIDE_W, Suffix = " px", Callback = function(v) win:SetSidebarWidth(v) end })
     pref(wsec, "AddToggle", { Name = "Animated Border", NoFastMenu = true, Tooltip = "A glowing accent line running around the window", Callback = function(v) win:SetBorderGlow(v) end })
@@ -5235,15 +5396,18 @@ function Window:AddSettingsTab()
     if not IS_MOBILE then
         pref(wsec, "AddToggle", { Name = "Custom Cursor", NoFastMenu = true, Tooltip = "An accent cursor with a trail while the menu is open", Callback = function(v) win:SetCustomCursor(v) end })
     end
-    pref(wsec, "AddSlider", { Name = "Bar Width", Min = 40, Max = 600, Default = BAR_W, Suffix = " px", Tooltip = "Length of the open bar at the bottom of the screen", Callback = function(v) win:SetBarWidth(v) end })
+    pref(wsec, "AddSlider", { Name = "Bar Width", Min = 40, Max = 600, Default = win.BarWidth or BAR_W, Suffix = " px", Tooltip = "Length of the open bar at the bottom of the screen", Callback = function(v) win:SetBarWidth(v) end })
 
     local anim = CL:CreateSection({ Name = "Animation", Icon = "wand-sparkles" })
-    pref(anim, "AddSlider", { Name = "Animation Speed", Tooltip = "Speed of every menu animation", Min = 30, Max = 300, Default = 100, Suffix = "%", Callback = function(v) Library:SetAnimationSpeed(v / 100) end })
-    pref(anim, "AddDropdown", { Name = "Open Style", Options = { "Pop", "Zoom", "Slide", "Fade", "TV" }, Default = "Pop", Tooltip = "How the menu appears", Callback = function(v) win.OpenStyle = v end })
-    pref(anim, "AddDropdown", { Name = "Tab Animation", Tooltip = "How pages change when you switch tabs", Options = { "Slide Up", "Slide Side", "Fade", "None" }, Default = "Slide Up", Callback = function(v) win.TabAnim = v end })
+    pref(anim, "AddSlider", { Name = "Animation Speed", Tooltip = "Speed of every menu animation", Min = 30, Max = 300, Default = math.floor(Library._AnimSpeed * 100 + 0.5), Suffix = "%", Callback = function(v) Library:SetAnimationSpeed(v / 100) end })
+    pref(anim, "AddDropdown", { Name = "Open Style", Options = { "Pop", "Zoom", "Slide", "Fade", "TV" }, Default = win.OpenStyle or "Pop", Tooltip = "How the menu appears", Callback = function(v) win.OpenStyle = v end })
+    pref(anim, "AddDropdown", { Name = "Tab Animation", Tooltip = "How pages change when you switch tabs", Options = { "Slide Up", "Slide Side", "Fade", "None" }, Default = win.TabAnim or "Slide Up", Callback = function(v) win.TabAnim = v end })
 
     local fx = CR:CreateSection({ Name = "Effects", Icon = "sparkles" })
-    pref(fx, "AddDropdown", { Name = "Background Effect", Tooltip = "Particles on screen behind the menu", Options = Library.EffectNames, Default = win.Effects.Name, Callback = function(v) win:SetEffect(v) end })
+    pref(fx, "AddDropdown", { Name = "Background Effect", Tooltip = "Particles on screen behind the menu", Options = Library.EffectNames, Default = win.Effects.Name, Callback = function(v)
+        if not prefsReady and v == win.Effects.Name then return end
+        win:SetEffect(v)
+    end })
     pref(fx, "AddSlider", { Name = "Effect Density", Tooltip = "How many particles", Min = 20, Max = 300, Default = 100, Suffix = "%", Callback = function(v) win:SetEffectDensity(v / 100) end })
     pref(fx, "AddSlider", { Name = "Effect Speed", Tooltip = "How fast particles move", Min = 10, Max = 300, Default = 100, Suffix = "%", Callback = function(v) win:SetEffectSpeed(v / 100) end })
     local fxColorOn, fxPicker = false, nil
@@ -5252,6 +5416,7 @@ function Window:AddSettingsTab()
         win:SetEffectColor(v and fxPicker and fxPicker.Get() or nil)
     end })
     fxPicker = pref(fx, "AddColorPicker", { Name = "Effect Color", Tooltip = "Particle color when Custom Effect Color is on", Default = rgb(255, 255, 255), Callback = function(c) if fxColorOn then win:SetEffectColor(c) end end })
+    if fxColorOn then win:SetEffectColor(fxPicker.Get()) end
     pref(fx, "AddToggle", { Name = "Effects When Closed", NoFastMenu = true, Tooltip = "Keep the particles on screen while the menu is closed", Callback = function(v) win:SetEffectsAlways(v) end })
 
     local mus = CR:CreateSection({ Name = "Music", Icon = "music" })
@@ -5260,7 +5425,10 @@ function Window:AddSettingsTab()
 
     if #win.Art.List > 0 then
         local art = AL:CreateSection({ Name = "Corner Art", Icon = "image" })
-        pref(art, "AddDropdown", { Name = "Character Art", Tooltip = "Character standing in the screen corner. Random picks a new one every time the menu opens", Options = win.Art.Names(), Default = win.Art.Name, Callback = function(v) win:SetArt(v) end })
+        pref(art, "AddDropdown", { Name = "Character Art", Tooltip = "Character standing in the screen corner. Random picks a new one every time the menu opens", Options = win.Art.Names(), Default = win.Art.Name, Callback = function(v)
+            if not prefsReady and v == win.Art.Name then return end
+            win:SetArt(v)
+        end })
         pref(art, "AddDropdown", { Name = "Art Side", Tooltip = "Bottom-right or bottom-left corner", Options = { "Right", "Left" }, Default = win.Art.Side, Callback = function(v) win:SetArtSide(v) end })
         pref(art, "AddSlider", { Name = "Art Size", Min = 20, Max = 100, Default = win.Art.Size * 100, Suffix = "%", Tooltip = "Height as a share of the screen", Callback = function(v) win:SetArtSize(v / 100) end })
         pref(art, "AddSlider", { Name = "Art Offset", Min = 0, Max = 400, Default = win.Art.Offset, Suffix = " px", Tooltip = "Distance from the side of the screen", Callback = function(v) win:SetArtOffset(v) end })
@@ -5270,7 +5438,10 @@ function Window:AddSettingsTab()
     if #win.MenuArt.List > 0 then
         local ma = win.MenuArt
         local msec = AR:CreateSection({ Name = "Menu Art", Icon = "layout-panel-top" })
-        pref(msec, "AddDropdown", { Name = "Menu Art", Options = ma.Names(), Default = ma.Name, Tooltip = "A character leaning on the top of the menu", Callback = function(v) win:SetMenuArt(v) end })
+        pref(msec, "AddDropdown", { Name = "Menu Art", Options = ma.Names(), Default = ma.Name, Tooltip = "A character leaning on the top of the menu", Callback = function(v)
+            if not prefsReady and v == win.MenuArt.Name then return end
+            win:SetMenuArt(v)
+        end })
         pref(msec, "AddSlider", { Name = "Menu Art Position", Min = 0, Max = 100, Default = ma.Offset * 100, Suffix = "%", Tooltip = "Where along the top edge: 0% left, 100% right", Callback = function(v) win:SetMenuArtPosition(v / 100) end })
         pref(msec, "AddSlider", { Name = "Menu Art Size", Min = 15, Max = 150, Default = ma.Size * 100, Suffix = "%", Tooltip = "Width as a share of the window width", Callback = function(v) win:SetMenuArtSize(v / 100) end })
         pref(msec, "AddSlider", { Name = "Menu Art Overlap", Min = 0, Max = 80, Default = ma.Sink * 100, Suffix = "%", Tooltip = "How much of the picture sinks into the window (arms, elbows)", Callback = function(v) win:SetMenuArtOverlap(v / 100) end })
@@ -5302,6 +5473,7 @@ function Library:Unload()
     for _, fn in ipairs(self._OnUnload) do pcall(fn) end
     for _, c in ipairs(self._Conns) do pcall(function() c:Disconnect() end) end
     pcall(function() RunService:UnbindFromRenderStep("MoroLumina_Cursor") end)
+    pcall(function() UIS.MouseIconEnabled = true end)
     local w = self.Window
     if w then
         if w.Blur then pcall(function() w.Blur:Destroy() end) end
